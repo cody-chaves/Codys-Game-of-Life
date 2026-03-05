@@ -1,0 +1,614 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+  <title>Conway's Game of Life</title>
+  <style>
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; background: #141414; overflow: hidden; }
+    canvas { display: block; touch-action: none; }
+  </style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<script>
+'use strict';
+
+/* ── Config ──────────────────────────────────────────────────────────────── */
+const CELL_SIZE = 12;
+const START_FPS = 15;
+const IS_TOUCH  = 'ontouchstart' in window;
+const HUD_H     = IS_TOUCH ? 52 : 28;
+
+// Computed from the window size and updated on every resize
+let COLS, ROWS, GW, GH;
+
+function computeDims() {
+  COLS = Math.floor(window.innerWidth  / CELL_SIZE);
+  ROWS = Math.floor((window.innerHeight - HUD_H) / CELL_SIZE);
+  GW   = COLS * CELL_SIZE;
+  GH   = ROWS * CELL_SIZE;
+}
+
+/* ── Theme ───────────────────────────────────────────────────────────────── */
+let theme = 'green';  // 'green' | 'red' | 'blue'
+const THEMES = {
+  green: { bright: '#00c850', dim: '#00461e' },
+  red:   { bright: '#ff4040', dim: '#5a0a0a' },
+  blue:  { bright: '#4499ff', dim: '#0a1a5a' },
+};
+
+/* ── Colors ──────────────────────────────────────────────────────────────── */
+const C = {
+  darkBg:      '#141414',
+  black:       '#0a0a0a',
+  dimGreen:    '#00461e',
+  brightGreen: '#00c850',
+  white:       '#ffffff',
+  greyLight:   '#c8c8c8',
+  greyMid:     '#a0a0a0',
+  greyDim:     '#646464',
+  hudText:     '#b4b4b4',
+  btnHover:    '#00b446',
+  btnNormal:   '#008232',
+  cardHover:   '#006428',
+  cardNormal:  '#1e1e1e',
+  bdrHover:    '#00c850',
+  bdrNormal:   '#464646',
+  overlay:     'rgba(10,10,10,0.70)',
+};
+
+/* ── Controls reference ──────────────────────────────────────────────────── */
+const CTRL = [
+  ['Left click / drag', 'draw or erase cells'],
+  ['Space',             'pause / resume'],
+  ['R',                 'randomize grid'],
+  ['C',                 'clear grid'],
+  ['+ / -',             'speed up / slow down'],
+];
+
+/* ── Canvas ──────────────────────────────────────────────────────────────── */
+const canvas = document.getElementById('canvas');
+const ctx    = canvas.getContext('2d');
+const DPR    = window.devicePixelRatio || 1;
+
+function resizeCanvas() {
+  canvas.width        = GW           * DPR;
+  canvas.height       = (GH + HUD_H) * DPR;
+  canvas.style.width  = GW           + 'px';
+  canvas.style.height = (GH + HUD_H) + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);  // re-apply after every resize
+}
+
+/* ── Grid helpers ────────────────────────────────────────────────────────── */
+const makeRandom = () => {
+  const g = new Uint8Array(ROWS * COLS);
+  for (let i = 0; i < g.length; i++) g[i] = Math.random() < 0.3 ? 1 : 0;
+  return g;
+};
+
+const makeEmpty = () => new Uint8Array(ROWS * COLS);
+
+// Copy as much of an old grid as fits into the new dimensions, padding with 0s
+function remapGrid(old, oldRows, oldCols) {
+  const g = new Uint8Array(ROWS * COLS);
+  const minR = Math.min(oldRows, ROWS);
+  const minC = Math.min(oldCols, COLS);
+  for (let r = 0; r < minR; r++)
+    for (let c = 0; c < minC; c++)
+      g[r * COLS + c] = old[r * oldCols + c];
+  return g;
+}
+
+function step(g) {
+  const n = new Uint8Array(ROWS * COLS);
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      let nb = 0;
+      for (let dr = -1; dr <= 1; dr++)
+        for (let dc = -1; dc <= 1; dc++) {
+          if (!dr && !dc) continue;
+          nb += g[((r + dr + ROWS) % ROWS) * COLS + ((c + dc + COLS) % COLS)];
+        }
+      const alive = g[r * COLS + c];
+      n[r * COLS + c] = (alive && (nb === 2 || nb === 3)) || (!alive && nb === 3) ? 1 : 0;
+    }
+  }
+  return n;
+}
+
+/* ── Layout helpers (computed from current GW / GH) ─────────────────────── */
+const CARD_W = 260, CARD_H = 160, CARD_GAP = 40;
+
+// Returns the current bounding rect for each UI element
+function btn()         { return { x: GW/2-100, y: GH/2+160, w: 200, h: 52 }; }
+function settingsBtn() { return { x: GW/2-90,  y: GH/2+224, w: 180, h: 38 }; }
+function cleft()  {
+  if (IS_TOUCH) return { x: 20, y: GH/2 - 145, w: GW - 40, h: 120 };
+  return { x: GW/2-(CARD_W*2+CARD_GAP)/2,                    y: GH/2-CARD_H/2+20, w: CARD_W, h: CARD_H };
+}
+function cright() {
+  if (IS_TOUCH) return { x: 20, y: GH/2 + 5,   w: GW - 40, h: 120 };
+  return { x: GW/2-(CARD_W*2+CARD_GAP)/2+CARD_W+CARD_GAP, y: GH/2-CARD_H/2+20, w: CARD_W, h: CARD_H };
+}
+
+/* ── Low-level draw helpers ──────────────────────────────────────────────── */
+function rrect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.arcTo(x + w, y,     x + w, y + r,     r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
+  ctx.lineTo(x + r, y + h);
+  ctx.arcTo(x,     y + h, x,       y + h - r, r);
+  ctx.lineTo(x, y + r);
+  ctx.arcTo(x,     y,     x + r,   y,         r);
+  ctx.closePath();
+}
+
+function drawBg(bgGrid) {
+  ctx.fillStyle = C.darkBg;
+  ctx.fillRect(0, 0, GW, GH + HUD_H);
+  ctx.fillStyle = THEMES[theme].dim;
+  for (let r = 0; r < ROWS; r++)
+    for (let c = 0; c < COLS; c++)
+      if (bgGrid[r * COLS + c])
+        ctx.fillRect(c * CELL_SIZE, r * CELL_SIZE, CELL_SIZE - 1, CELL_SIZE - 1);
+  ctx.fillStyle = C.overlay;
+  ctx.fillRect(0, 0, GW, GH + HUD_H);
+}
+
+function inR(px, py, r) {
+  return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h;
+}
+
+/* ── Shared state ────────────────────────────────────────────────────────── */
+let screen     = 'title';
+let bgGrid     = null;
+let bgFrame    = 0;
+let bgLast     = 0;
+
+let grid       = null;
+let paused     = true;
+let fps        = START_FPS;
+let generation = 0;
+let drawVal    = null;
+let gameLast   = 0;
+
+let mx = 0, my = 0;
+
+/* ── Title screen ────────────────────────────────────────────────────────── */
+function renderTitle() {
+  drawBg(bgGrid);
+
+  const cx  = GW / 2;
+  const b   = btn();
+
+  ctx.textBaseline = 'top';
+  ctx.textAlign    = 'center';
+  ctx.fillStyle    = C.brightGreen;
+  ctx.font = 'bold 52px monospace';
+  ctx.fillText("Conway's",     cx, GH / 2 - 160);
+  ctx.fillText("Game of Life", cx, GH / 2 - 100);
+
+  if (IS_TOUCH) {
+    ctx.font      = '14px monospace';
+    ctx.fillStyle = C.greyDim;
+    ctx.textAlign = 'center';
+    ctx.fillText('Tap or drag on the grid to draw cells', cx, GH / 2 + 20);
+    ctx.fillText('Use the buttons at the bottom to play', cx, GH / 2 + 42);
+  } else {
+    ctx.font      = 'bold 14px monospace';
+    ctx.fillStyle = C.greyDim;
+    ctx.fillText('CONTROLS', cx, GH / 2 + 5);
+
+    ctx.font = '15px monospace';
+    let keyW = 0;
+    for (const [k] of CTRL) keyW = Math.max(keyW, ctx.measureText(k).width);
+    let actW = 0;
+    for (const [, a] of CTRL) actW = Math.max(actW, ctx.measureText(a).width);
+    const tableX = cx - (keyW + 16 + actW) / 2;
+
+    ctx.textAlign = 'left';
+    for (let i = 0; i < CTRL.length; i++) {
+      const ry = GH / 2 + 30 + i * 22;
+      ctx.fillStyle = C.brightGreen;
+      ctx.fillText(CTRL[i][0], tableX, ry);
+      ctx.fillStyle = C.greyLight;
+      ctx.fillText(CTRL[i][1], tableX + keyW + 16, ry);
+    }
+  }
+
+  const hov = inR(mx, my, b);
+  ctx.fillStyle = hov ? C.btnHover : C.btnNormal;
+  rrect(b.x, b.y, b.w, b.h, 8);
+  ctx.fill();
+
+  ctx.fillStyle    = C.white;
+  ctx.textAlign    = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 20px monospace';
+  ctx.fillText('START', b.x + b.w / 2, b.y + b.h / 2);
+
+  // SETTINGS button — outline style
+  const sb    = settingsBtn();
+  const sbHov = inR(mx, my, sb);
+  ctx.strokeStyle = sbHov ? C.greyLight : C.bdrNormal;
+  ctx.lineWidth   = 1.5;
+  rrect(sb.x, sb.y, sb.w, sb.h, 6);
+  ctx.stroke();
+  if (sbHov) {
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    rrect(sb.x, sb.y, sb.w, sb.h, 6);
+    ctx.fill();
+  }
+  ctx.fillStyle    = sbHov ? C.greyLight : C.greyMid;
+  ctx.textAlign    = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = '14px monospace';
+  ctx.fillText('SETTINGS', sb.x + sb.w / 2, sb.y + sb.h / 2);
+}
+
+/* ── Mode-select screen ──────────────────────────────────────────────────── */
+const DESC_DRAW = ['Paint your own starting', 'cells on the grid, then', IS_TOUCH ? 'tap Play to begin.' : 'press Space to begin.'];
+const DESC_RAND = ['Fill the grid with a',    'random pattern and',      IS_TOUCH ? 'tap Play to begin.' : 'press Space to begin.'];
+
+function drawCard(card, title, desc) {
+  const hov = inR(mx, my, card);
+  ctx.fillStyle = hov ? C.cardHover : C.cardNormal;
+  rrect(card.x, card.y, card.w, card.h, 10);
+  ctx.fill();
+  ctx.strokeStyle = hov ? C.bdrHover : C.bdrNormal;
+  ctx.lineWidth   = 2;
+  rrect(card.x, card.y, card.w, card.h, 10);
+  ctx.stroke();
+
+  ctx.textAlign    = 'center';
+  ctx.textBaseline = 'top';
+  ctx.font      = 'bold 20px monospace';
+  ctx.fillStyle = hov ? C.brightGreen : C.greyLight;
+  ctx.fillText(title, card.x + card.w / 2, card.y + 20);
+
+  ctx.font      = '13px monospace';
+  ctx.fillStyle = C.greyMid;
+  const descY = card.y + Math.round(card.h * 0.44);
+  for (let i = 0; i < desc.length; i++)
+    ctx.fillText(desc[i], card.x + card.w / 2, descY + i * 20);
+}
+
+function renderMode() {
+  drawBg(bgGrid);
+
+  const cl = cleft(), cr = cright();
+
+  ctx.textAlign    = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = C.greyLight;
+  ctx.font = 'bold 26px monospace';
+  ctx.fillText('How do you want to start?', GW / 2, cl.y - 55);
+
+  drawCard(cl, 'DRAW',      DESC_DRAW);
+  drawCard(cr, 'RANDOMIZE', DESC_RAND);
+}
+
+/* ── Settings screen ─────────────────────────────────────────────────────── */
+const THEME_OPTS  = ['green', 'red', 'blue'];
+const SWATCH_W    = 140, SWATCH_H = 160, SWATCH_GAP = 30;
+
+function swatchRect(i) {
+  const sw = IS_TOUCH ? 90  : SWATCH_W;
+  const sh = IS_TOUCH ? 120 : SWATCH_H;
+  const sg = IS_TOUCH ? 14  : SWATCH_GAP;
+  const totalW = sw * 3 + sg * 2;
+  return { x: GW/2 - totalW/2 + i*(sw+sg), y: GH/2 - sh/2 + 10, w: sw, h: sh };
+}
+function backBtn() {
+  const s = swatchRect(0);
+  return { x: GW/2-80, y: s.y + s.h + 20, w: 160, h: 38 };
+}
+
+function renderSettings() {
+  drawBg(bgGrid);
+
+  ctx.textAlign    = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = C.greyLight;
+  ctx.font = 'bold 26px monospace';
+  ctx.fillText('COLOR THEME', GW / 2, swatchRect(0).y - 38);
+
+  for (let i = 0; i < THEME_OPTS.length; i++) {
+    const name   = THEME_OPTS[i];
+    const colors = THEMES[name];
+    const s      = swatchRect(i);
+    const sel    = theme === name;
+    const hov    = inR(mx, my, s);
+
+    // Card background
+    ctx.fillStyle = (sel || hov) ? 'rgba(255,255,255,0.07)' : C.cardNormal;
+    rrect(s.x, s.y, s.w, s.h, 10);
+    ctx.fill();
+
+    // Border — bright theme color if selected, light grey if hovered, dim otherwise
+    ctx.strokeStyle = sel ? colors.bright : (hov ? C.greyLight : C.bdrNormal);
+    ctx.lineWidth   = sel ? 2.5 : 1.5;
+    rrect(s.x, s.y, s.w, s.h, 10);
+    ctx.stroke();
+
+    // Color preview: outer circle (bright), inner circle (dim)
+    const cx2    = s.x + s.w / 2;
+    const cy2    = s.y + Math.round(s.h * 0.4);
+    const outerR = Math.min(30, Math.round(s.h * 0.2));
+    const innerR = Math.min(18, Math.round(s.h * 0.12));
+    ctx.beginPath();
+    ctx.arc(cx2, cy2, outerR, 0, Math.PI * 2);
+    ctx.fillStyle = colors.bright;
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(cx2, cy2, innerR, 0, Math.PI * 2);
+    ctx.fillStyle = colors.dim;
+    ctx.fill();
+
+    // Label
+    ctx.textAlign    = 'center';
+    ctx.textBaseline = 'top';
+    ctx.font      = 'bold 15px monospace';
+    ctx.fillStyle = sel ? colors.bright : (hov ? C.greyLight : C.greyMid);
+    ctx.fillText(name.toUpperCase(), cx2, s.y + s.h - 40);
+
+    // "● selected" indicator
+    if (sel) {
+      ctx.font      = '12px monospace';
+      ctx.fillStyle = colors.bright;
+      ctx.fillText('● selected', cx2, s.y + s.h - 22);
+    }
+  }
+
+  // Back button (outline)
+  const bb    = backBtn();
+  const bbHov = inR(mx, my, bb);
+  ctx.strokeStyle = bbHov ? C.greyLight : C.bdrNormal;
+  ctx.lineWidth   = 1.5;
+  rrect(bb.x, bb.y, bb.w, bb.h, 6);
+  ctx.stroke();
+  if (bbHov) {
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    rrect(bb.x, bb.y, bb.w, bb.h, 6);
+    ctx.fill();
+  }
+  ctx.fillStyle    = bbHov ? C.greyLight : C.greyMid;
+  ctx.textAlign    = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = '14px monospace';
+  ctx.fillText('← BACK', bb.x + bb.w / 2, bb.y + bb.h / 2);
+}
+
+/* ── Game screen ─────────────────────────────────────────────────────────── */
+function renderGame() {
+  ctx.fillStyle = C.darkBg;
+  ctx.fillRect(0, 0, GW, GH);
+  ctx.fillStyle = THEMES[theme].bright;
+  for (let r = 0; r < ROWS; r++)
+    for (let c = 0; c < COLS; c++)
+      if (grid[r * COLS + c])
+        ctx.fillRect(c * CELL_SIZE, r * CELL_SIZE, CELL_SIZE - 1, CELL_SIZE - 1);
+
+  ctx.fillStyle = C.black;
+  ctx.fillRect(0, GH, GW, HUD_H);
+
+  if (IS_TOUCH) {
+    const bw     = GW / 4;
+    const labels = ['← MENU', paused ? '▶ PLAY' : '⏸ PAUSE', '↺ RAND', '✕ CLEAR'];
+    ctx.font         = '13px monospace';
+    ctx.textAlign    = 'center';
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i < 4; i++) {
+      if (i > 0) {
+        ctx.strokeStyle = '#2a2a2a';
+        ctx.lineWidth   = 1;
+        ctx.beginPath();
+        ctx.moveTo(i * bw, GH + 8);
+        ctx.lineTo(i * bw, GH + HUD_H - 8);
+        ctx.stroke();
+      }
+      ctx.fillStyle = C.hudText;
+      ctx.fillText(labels[i], i * bw + bw / 2, GH + HUD_H / 2);
+    }
+  } else {
+    let alive = 0;
+    for (let i = 0; i < grid.length; i++) alive += grid[i];
+
+    ctx.fillStyle    = C.hudText;
+    ctx.font         = '13px monospace';
+    ctx.textAlign    = 'left';
+    ctx.textBaseline = 'middle';
+
+    const txt = (generation === 0 && paused)
+      ? '  Draw cells or press Space to start  |  [R] random  [C] clear  [Esc] menu'
+      : `  ${paused ? 'PAUSED' : 'RUNNING'}  |  Gen: ${generation.toLocaleString()}  |  Alive: ${alive.toLocaleString()}  |  Speed: ${fps} fps  |  [Space] pause  [R] random  [C] clear  [+/-] speed  [Esc] menu`;
+    ctx.fillText(txt, 4, GH + HUD_H / 2);
+  }
+}
+
+/* ── Main loop ───────────────────────────────────────────────────────────── */
+function tick(now) {
+  requestAnimationFrame(tick);
+
+  if (screen !== 'game' && now - bgLast >= 1000 / 30) {
+    bgLast = now;
+    bgFrame++;
+    if (bgFrame % 4 === 0) bgGrid = step(bgGrid);
+  }
+
+  if      (screen === 'title')    renderTitle();
+  else if (screen === 'mode')     renderMode();
+  else if (screen === 'settings') renderSettings();
+  else {
+    if (!paused && now - gameLast >= 1000 / fps) {
+      gameLast = now;
+      grid = step(grid);
+      generation++;
+    }
+    renderGame();
+  }
+}
+
+/* ── Resize ──────────────────────────────────────────────────────────────── */
+function handleResize() {
+  const oldRows = ROWS, oldCols = COLS;
+  computeDims();
+  resizeCanvas();
+  bgGrid = makeRandom();
+  bgFrame = 0;
+  if (grid !== null) grid = remapGrid(grid, oldRows, oldCols);
+}
+
+let resizeTimer;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(handleResize, 100);
+});
+
+/* ── Input helpers ───────────────────────────────────────────────────────── */
+function canvasXY(e) {
+  const r = canvas.getBoundingClientRect();
+  return [e.clientX - r.left, e.clientY - r.top];
+}
+
+function goToTitle()    { screen = 'title';    bgGrid = makeRandom(); bgFrame = 0; }
+function goToMode()     { screen = 'mode';     bgGrid = makeRandom(); bgFrame = 0; }
+function goToSettings() { screen = 'settings'; }
+
+/* ── Mouse ───────────────────────────────────────────────────────────────── */
+canvas.addEventListener('mousemove', e => {
+  [mx, my] = canvasXY(e);
+
+  if (screen === 'title') {
+    canvas.style.cursor = (inR(mx, my, btn()) || inR(mx, my, settingsBtn())) ? 'pointer' : 'default';
+  } else if (screen === 'mode') {
+    canvas.style.cursor = (inR(mx, my, cleft()) || inR(mx, my, cright())) ? 'pointer' : 'default';
+  } else if (screen === 'settings') {
+    const onSwatch = THEME_OPTS.some((_, i) => inR(mx, my, swatchRect(i)));
+    canvas.style.cursor = (onSwatch || inR(mx, my, backBtn())) ? 'pointer' : 'default';
+  } else {
+    canvas.style.cursor = 'crosshair';
+    if (drawVal !== null) {
+      const c = Math.floor(mx / CELL_SIZE);
+      const r = Math.floor(my / CELL_SIZE);
+      if (r >= 0 && r < ROWS && c >= 0 && c < COLS)
+        grid[r * COLS + c] = drawVal;
+    }
+  }
+});
+
+canvas.addEventListener('mousedown', e => {
+  if (e.button !== 0) return;
+  const [px, py] = canvasXY(e);
+
+  if (screen === 'title') {
+    if      (inR(px, py, btn()))         goToMode();
+    else if (inR(px, py, settingsBtn())) goToSettings();
+  } else if (screen === 'settings') {
+    for (let i = 0; i < THEME_OPTS.length; i++) {
+      if (inR(px, py, swatchRect(i))) { theme = THEME_OPTS[i]; return; }
+    }
+    if (inR(px, py, backBtn())) goToTitle();
+  } else if (screen === 'mode') {
+    if      (inR(px, py, cleft()))  { grid = makeEmpty();  screen = 'game'; paused = true; generation = 0; }
+    else if (inR(px, py, cright())) { grid = makeRandom(); screen = 'game'; paused = true; generation = 0; }
+  } else {
+    const c = Math.floor(px / CELL_SIZE);
+    const r = Math.floor(py / CELL_SIZE);
+    if (r >= 0 && r < ROWS && c >= 0 && c < COLS) {
+      grid[r * COLS + c] ^= 1;
+      drawVal = grid[r * COLS + c];
+    }
+  }
+});
+
+canvas.addEventListener('mouseup',     e => { if (e.button === 0) drawVal = null; });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+/* ── Touch ───────────────────────────────────────────────────────────────── */
+function touchXY(e) {
+  const r = canvas.getBoundingClientRect();
+  const t = e.changedTouches[0] || e.touches[0];
+  return [t.clientX - r.left, t.clientY - r.top];
+}
+
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  const [px, py] = touchXY(e);
+
+  if (screen === 'title') {
+    if      (inR(px, py, btn()))         goToMode();
+    else if (inR(px, py, settingsBtn())) goToSettings();
+  } else if (screen === 'settings') {
+    for (let i = 0; i < THEME_OPTS.length; i++) {
+      if (inR(px, py, swatchRect(i))) { theme = THEME_OPTS[i]; return; }
+    }
+    if (inR(px, py, backBtn())) goToTitle();
+  } else if (screen === 'mode') {
+    if      (inR(px, py, cleft()))  { grid = makeEmpty();  screen = 'game'; paused = true; generation = 0; }
+    else if (inR(px, py, cright())) { grid = makeRandom(); screen = 'game'; paused = true; generation = 0; }
+  } else {
+    if (py >= GH) {
+      // HUD button tap
+      const bi = Math.floor(px / (GW / 4));
+      if      (bi === 0) goToTitle();
+      else if (bi === 1) paused = !paused;
+      else if (bi === 2) { grid = makeRandom(); generation = 0; }
+      else if (bi === 3) { grid = makeEmpty();  generation = 0; }
+    } else {
+      // Grid tap — toggle cell and set drawVal for drag-painting
+      const c = Math.floor(px / CELL_SIZE);
+      const r = Math.floor(py / CELL_SIZE);
+      if (r >= 0 && r < ROWS && c >= 0 && c < COLS) {
+        grid[r * COLS + c] ^= 1;
+        drawVal = grid[r * COLS + c];
+      }
+    }
+  }
+}, { passive: false });
+
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  if (screen !== 'game' || drawVal === null) return;
+  const [px, py] = touchXY(e);
+  const c = Math.floor(px / CELL_SIZE);
+  const r = Math.floor(py / CELL_SIZE);
+  if (r >= 0 && r < ROWS && c >= 0 && c < COLS)
+    grid[r * COLS + c] = drawVal;
+}, { passive: false });
+
+canvas.addEventListener('touchend', () => { drawVal = null; }, { passive: false });
+
+/* ── Keyboard ────────────────────────────────────────────────────────────── */
+document.addEventListener('keydown', e => {
+  if (screen === 'title') {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); goToMode(); }
+  } else if (screen === 'mode') {
+    if (e.key === 'Escape') goToTitle();
+  } else if (screen === 'settings') {
+    if (e.key === 'Escape') goToTitle();
+  } else {
+    switch (e.key) {
+      case ' ':      e.preventDefault(); paused = !paused;           break;
+      case 'r': case 'R': grid = makeRandom(); generation = 0;       break;
+      case 'c': case 'C': grid = makeEmpty();  generation = 0;       break;
+      case '+': case '=': fps = Math.min(fps + 5, 60);               break;
+      case '-':           fps = Math.max(fps - 5, 1);                break;
+      case 'Escape':      goToTitle();                                break;
+    }
+  }
+});
+
+/* ── Init ────────────────────────────────────────────────────────────────── */
+computeDims();
+resizeCanvas();
+bgGrid = makeRandom();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
